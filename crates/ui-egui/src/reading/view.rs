@@ -69,6 +69,8 @@ pub struct Doc {
     pub responsive: bool,
     /// The window is dark and the message brings its own design for dark windows.
     pub sender_dark: bool,
+    /// The `<body>`'s non-white background colour, extended across the pane margins.
+    pub background: Option<mailcraft_html::Rgb>,
     /// What is shown is the message's text part: it has no HTML, or its HTML came to nothing here.
     pub from_text: bool,
 }
@@ -98,11 +100,11 @@ impl Doc {
         // the text: decided as for everyone who reads the message (`mailcraft_html::shows_html`).
         let shows =
             |blocks: &[Block]| mailcraft_html::shows_html(blocks, &message.body.text, can_download, |src| images::attachment(message, src).is_some());
-        let (blocks, sender_dark, from_text) = match parsed {
-            Some(read) if shows(&read.blocks) => (read.blocks, read.dark_design, false),
-            _ => (mailcraft_html::text_blocks(&message.body.text), false, true),
+        let (blocks, sender_dark, background, from_text) = match parsed {
+            Some(read) if shows(&read.blocks) => (read.blocks, read.dark_design, read.background, false),
+            _ => (mailcraft_html::text_blocks(&message.body.text), false, None, true),
         };
-        Doc { lists, responsive, sender_dark, from_text, ..Doc::from_blocks(blocks) }
+        Doc { lists, responsive, sender_dark, background, from_text, ..Doc::from_blocks(blocks) }
     }
 
     /// The blocks as a body, with what is known of their pictures on the web.
@@ -627,13 +629,22 @@ pub fn on_light_page(app: &MailApp, place: Place) -> bool {
 
 /// What the body scrolls on: the light theme's page when [`on_light_page`] (the edges of the
 /// scrolling fade to it too), with the light theme's visuals in `ui` for what egui draws on it,
-/// its scroll bars; else the window's own.
-pub fn page(app: &MailApp, place: Place, ui: &mut Ui) -> egui::Frame {
-    if !on_light_page(app, place) {
-        return egui::Frame::NONE;
+/// its scroll bars; else the window's own. When the message's `<body>` names a non-white
+/// background colour, extend it across the pane margins as browsers and mail clients do.
+pub fn page_for(app: &MailApp, place: Place, ui: &mut Ui, background: Option<mailcraft_html::Rgb>, sender_dark: bool) -> egui::Frame {
+    let light = on_light_page(app, place);
+    if light {
+        *ui.visuals_mut() = ui.ctx().style_of(egui::Theme::Light).visuals.clone();
     }
-    *ui.visuals_mut() = ui.ctx().style_of(egui::Theme::Light).visuals.clone();
-    egui::Frame::NONE.fill(Tokens::light().surface)
+    let mut t = if light { Tokens::light() } else { Tokens::get(ui.ctx()) };
+    t.sender_dark = sender_dark && t.dark;
+    if let Some(bg) = background {
+        egui::Frame::NONE.fill(Paper::of(bg, &t).fill)
+    } else if light {
+        egui::Frame::NONE.fill(Tokens::light().surface)
+    } else {
+        egui::Frame::NONE
+    }
 }
 
 /// Look at what is laid out of a message's body where it is shown, when it is shown there.

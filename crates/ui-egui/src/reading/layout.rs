@@ -2128,15 +2128,16 @@ fn table_block(cx: &mut Cx<'_>, table: &Table, align: Align, x: f32, y: f32, roo
             let behind = cx.behind_slot(placed.cell.bg_picture.as_deref());
             let inside = cx.lit(&behind, placed.cell.background, inside);
             let width = (right - left - pad.across()).max(MIN_CELL.min(right - left));
-            let bottom =
+            let content_bottom =
                 flow(cx, &placed.cell.blocks, left + pad.left.min((right - left) / 2.0), top + pad.top, width, inside, depth + 1) + pad.bottom;
+            let bottom = placed.cell.height.map_or(content_bottom, |h| content_bottom.max(top + f32::from(h)));
             done.push((next, slot, behind, inside, bottom));
             // ponytail: a cell spanning rows stays at the top; place it once the last row is known if senders need it.
             let single = placed.rows == 1;
             let alone = single && !placed.cell.blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_)));
-            laid.push((if alone { first..cx.items.len() } else { 0..0 }, bottom));
+            laid.push((if alone { first..cx.items.len() } else { 0..0 }, content_bottom));
             if single && placed.cell.valign.is_some() {
-                told.push((first..cx.items.len(), slot, bottom, placed.cell.valign));
+                told.push((first..cx.items.len(), slot, content_bottom, placed.cell.valign));
             }
             next += 1;
         }
@@ -2269,12 +2270,13 @@ fn stacked(cx: &mut Cx<'_>, table: &Table, x: f32, y: f32, room: f32, paper: Pap
             let behind = cx.behind_slot(cell.bg_picture.as_deref());
             let inside = cx.lit(&behind, cell.background, inside);
             let width = (room - pad.across()).max(MIN_CELL.min(room));
-            let bottom = if depth >= MAX_NESTING {
+            let content_bottom = if depth >= MAX_NESTING {
                 // Too deep to go on: what is in the cell is not laid out.
                 at + pad.top + pad.bottom
             } else {
                 flow(cx, &cell.blocks, x + pad.left.min(room / 2.0), at + pad.top, width, inside, depth + 1) + pad.bottom
             };
+            let bottom = cell.height.map_or(content_bottom, |h| content_bottom.max(at + f32::from(h)));
             let rect = Rect::from_min_max(pos2(x, at), pos2(x + room, bottom));
             if let Some(slot) = slot {
                 cx.fill_slot(slot, rect, inside.fill, f32::from(cell.radius));

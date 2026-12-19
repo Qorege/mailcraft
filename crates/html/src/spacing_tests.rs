@@ -331,3 +331,165 @@ fn a_section_tag_inside_a_cell_changes_nothing() {
     let html = "<table border=1><tr><td>a<tbody hidden></td><td>1</td></tr><tr><td>Shown</td><td>2</td></tr></table>";
     assert!(crate::to_text(html).contains("Shown"));
 }
+
+#[test]
+fn spacer_rows_matching_or_inheriting_a_card_backdrop_keep_their_height() {
+    let html = "<table bgcolor='#f4f4f4' cellpadding=0 cellspacing=0 width=600>\
+        <tr><td bgcolor='#f4f4f4' height=14></td></tr>\
+        <tr><td align=center>\
+          <table bgcolor='#ffffff' cellpadding=0 cellspacing=0 width=500>\
+            <tr><td bgcolor='#ffffff' height=24></td></tr>\
+            <tr><td height=12 style='font-size:0;line-height:0'>&nbsp;</td></tr>\
+            <tr><td>Card</td></tr>\
+            <tr><td height=60></td></tr>\
+          </table>\
+        </td></tr>\
+        <tr><td height=20></td></tr>\
+        <tr><td>Footer</td></tr>\
+      </table>";
+    let blocks = parse(html);
+    let outer = table(&blocks);
+    assert_eq!(outer.rows.len(), 4, "{outer:?}");
+    assert_eq!(outer.rows[0].cells[0].padding, top(14));
+    assert_eq!(outer.rows[0].cells[0].background, None);
+    assert_eq!(outer.rows[2].cells[0].padding, top(20));
+    let inner = table(&outer.rows[1].cells[0].blocks);
+    assert_eq!(inner.rows.len(), 4, "{inner:?}");
+    assert_eq!(inner.rows[0].cells[0].padding, top(24));
+    assert_eq!(inner.rows[0].cells[0].background, None);
+    assert_eq!(inner.rows[1].cells[0].padding, top(12));
+    assert_eq!(inner.rows[3].cells[0].padding, top(60));
+    // A row with the matching background also lends its colour to a spacer cell.
+    let row_bg =
+        parse("<table bgcolor='#ffffff'><tr><td height=1></td></tr><tr bgcolor='#ffffff'><td height=16></td></tr><tr><td>x</td></tr></table>");
+    let t = table(&row_bg);
+    assert_eq!(t.rows.len(), 3, "{t:?}");
+    assert_eq!(t.rows[0].cells[0].padding, top(1));
+    assert_eq!(t.rows[1].cells[0].padding, top(16));
+    // A spacer cell with explicit padding (not inherited cellpadding) is kept too.
+    let padded = parse("<p>Before</p><table cellpadding=0><tr><td style='padding-top:18px'></td></tr><tr><td>After</td></tr></table>");
+    assert_eq!(padded.len(), 2);
+    assert_eq!(padded[1].gap, 18);
+    let padded_top = parse(
+        "<table bgcolor='#ffffff' cellpadding=0><tr><td><table cellpadding=0><tr><td style='padding-top:18px'></td></tr><tr><td>After</td></tr></table></td></tr></table>",
+    );
+    assert_eq!(table(&padded_top).rows[0].cells[0].padding, top(18));
+    // Empty cells that only inherit cellpadding still collapse away.
+    let inherited = parse("<p>Before</p><table cellpadding=10><tr><td></td></tr><tr><td style='padding:0'>After</td></tr></table>");
+    assert_eq!(inherited.len(), 2);
+    assert_eq!(inherited[1].gap, 0);
+}
+
+#[test]
+fn explicit_gaps_survive_the_start_and_end_of_a_cell_and_nested_plain_table() {
+    let html = "<table bgcolor='#f4f4f4' cellpadding=0 cellspacing=0 width=600>\
+        <tr><td><table width='100%' cellpadding=0 cellspacing=0><tr><td style='padding:14px 0 12px 0'>Preheader</td></tr></table></td></tr>\
+        <tr><td><table bgcolor='#ffffff' cellpadding=0 cellspacing=0 width=500>\
+          <tr><td><table width='100%' cellpadding=0 cellspacing=0><tr><td style='padding:24px 40px 20px 40px'>Header</td></tr></table></td></tr>\
+          <tr><td><table width='100%' cellpadding=0 cellspacing=0><tr><td style='padding:16px 40px 60px 40px'>Signoff</td></tr></table></td></tr>\
+        </table></td></tr>\
+        <tr><td><table width='100%' cellpadding=0 cellspacing=0><tr><td style='padding:20px 0 28px 0'>Icons</td></tr></table></td></tr>\
+        <tr><td><table width='100%' cellpadding=0 cellspacing=0><tr><td style='padding:0 0 40px 0'>Footer</td></tr></table></td></tr>\
+      </table>";
+    let blocks = parse(html);
+    let outer = table(&blocks);
+    assert_eq!(outer.rows[0].cells[0].padding, Some(Insets { top: 14, right: 0, bottom: 12, left: 0 }));
+    let card = table(&outer.rows[1].cells[0].blocks);
+    assert_eq!(card.rows[0].cells[0].padding, Some(Insets { top: 24, right: 0, bottom: 20, left: 0 }));
+    assert_eq!(card.rows[1].cells[0].padding, Some(Insets { top: 16, right: 0, bottom: 60, left: 0 }));
+    assert_eq!(outer.rows[2].cells[0].padding, Some(Insets { top: 20, right: 0, bottom: 28, left: 0 }));
+    assert_eq!(outer.rows[3].cells[0].padding, Some(Insets { top: 0, right: 0, bottom: 40, left: 0 }));
+    // Margin-top and margin-bottom on first and last children of a cell survive too.
+    let margins = parse("<table bgcolor='#f4f4f4' cellpadding=0><tr><td><p style='margin:20px 0 30px 0'>Card</p></td></tr></table>");
+    assert_eq!(table(&margins).rows[0].cells[0].padding, Some(Insets { top: 20, right: 0, bottom: 30, left: 0 }));
+    // An unwrapped plain table spacer row keeps its exact height instead of inflating to a paragraph gap.
+    let plain_spacer = parse(
+        "<table bgcolor='#ffffff' cellpadding=0><tr><td>\
+           <table width='100%' cellpadding=0><tr><td>One</td></tr><tr><td height=4></td></tr><tr><td>Two</td></tr></table>\
+         </td></tr></table>",
+    );
+    let blocks_in = &table(&plain_spacer).rows[0].cells[0].blocks;
+    assert_eq!(blocks_in.len(), 2, "{blocks_in:?}");
+    assert_eq!((blocks_in[1].space, blocks_in[1].gap), (0, 4));
+    // A spacer div whose colour matches its enclosing card still becomes a bar, and a non-empty one unwraps.
+    let div_bar =
+        parse("<table bgcolor='#f4f4f4' cellpadding=0><tr><td><div style='background:#f4f4f4;height:20px'></div><p>After</p></td></tr></table>");
+    let cell_blocks = &table(&div_bar).rows[0].cells[0].blocks;
+    assert_eq!(cell_blocks.len(), 2, "{cell_blocks:?}");
+    assert_eq!(table(cell_blocks).rows[0].cells[0].padding, top(20));
+    let div_text = parse(
+        "<table bgcolor='#f4f4f4' cellpadding=0><tr><td><div style='background:#f4f4f4;height:20px'><p style='margin:12px 0 18px 0'>Hi</p></div></td></tr></table>",
+    );
+    assert_eq!(table(&div_text).rows[0].cells[0].padding, Some(Insets { top: 12, right: 0, bottom: 18, left: 0 }));
+}
+
+#[test]
+fn standalone_styled_links_fixed_width_pills_spacers_heights_and_body_bg() {
+    // Body non-white background is surfaced for viewport propagation; white is not.
+    let read = crate::parse_in("<body style='background-color:#f4f4f4'><p>Top note</p></body>", &crate::Env::default());
+    assert_eq!(read.background, Some(Rgb(0xf4, 0xf4, 0xf4)));
+    let white = crate::parse_in("<body style='background-color:#ffffff'><p>Top note</p></body>", &crate::Env::default());
+    assert_eq!(white.background, None);
+
+    // Standalone <a> with background + padding becomes an inline box; one inside a sentence stays inline.
+    let button_html = "<table bgcolor='#f4f4f4'><tr><td bgcolor='#ffffff'>\
+        <p>Before</p>\
+        <div style='height:32px'></div>\
+        <p style='text-align:center'><a href='https://example.org/go' style='padding:10px 24px;background-color:#2a9d63;color:#ffffff;border-radius:5px;text-decoration:none'>Confirm</a></p>\
+        <div style='height:32px'></div>\
+        <p>Click <a href='https://example.org/in' style='padding:4px 8px;background-color:#2a9d63;color:#ffffff'>here</a> now.</p>\
+        </td></tr></table>";
+    let blocks = parse(button_html);
+    let card = &table(&blocks).rows[0].cells[0].blocks;
+    assert_eq!(card.len(), 5, "{card:?}");
+    assert_eq!(table(&card[1..2]).rows[0].cells[0].padding, top(32));
+    let btn = table(&card[2..3]);
+    assert!(btn.inline);
+    assert_eq!(card[2].align, crate::Align::Center);
+    assert_eq!(btn.rows[0].cells[0].radius, 5);
+    assert_eq!(btn.rows[0].cells[0].padding, Some(Insets { top: 10, right: 24, bottom: 10, left: 24 }));
+    assert_eq!(btn.rows[0].cells[0].blocks[0].spans[0].link.as_deref(), Some("https://example.org/go"));
+    assert_eq!(table(&card[3..4]).rows[0].cells[0].padding, top(32));
+    assert!(matches!(card[4].kind, BlockKind::Paragraph));
+    assert!(card[4].spans.iter().any(|s| s.text == "here" && s.background == Some(Rgb(0x2a, 0x9d, 0x63))));
+
+    // Fixed-width boxed div keeps its width, height, radius, and centers inside <td align=center>.
+    let pill_html = "<table width='600'><tr><td align='center'>\
+        <div style='display:block;width:250px;height:42px;border-radius:21px;background-color:#1c77c3'>\
+          <a href='https://example.org/plan' style='display:block;color:#ffffff;line-height:42px;text-decoration:none'>Choose plan</a>\
+        </div>\
+        </td></tr><tr><td height='48'><div style='height:48px;border-bottom:3px solid #f0f0f0'></div></td></tr></table>";
+    let pill_blocks = parse(pill_html);
+    let outer = table(&pill_blocks);
+    let pill_block = &outer.rows[0].cells[0].blocks[0];
+    assert_eq!(pill_block.align, crate::Align::Center);
+    let pill = match &pill_block.kind {
+        BlockKind::Table(t) => t,
+        other => panic!("expected pill table, got {other:?}"),
+    };
+    assert_eq!(pill.width, Some(crate::Length::Px(250)));
+    assert_eq!(pill.radius, 21);
+    assert_eq!(pill.rows[0].cells[0].height, Some(42));
+    // Rule-only spacer cell keeps height=48 and aligns the rule to the bottom without doubling padding.
+    let divider = &outer.rows[1].cells[0];
+    assert_eq!(divider.height, Some(48));
+    assert_eq!(divider.valign, Some(crate::VAlign::Bottom));
+    assert_eq!(divider.padding, None);
+    assert_eq!(divider.blocks.len(), 1);
+    assert!(matches!(divider.blocks[0].kind, BlockKind::Rule));
+    assert_eq!(divider.blocks[0].gap, 0);
+
+    // Single-row table height propagates to its cell.
+    let stripe = parse(
+        "<table width='600' height='60' bgcolor='#43324d'><tr><td align='center' valign='middle'><p style='color:#fff'>Footer line</p></td></tr></table>",
+    );
+    let stripe_cell = &table(&stripe).rows[0].cells[0];
+    assert_eq!(stripe_cell.height, Some(60));
+    assert_eq!(stripe_cell.valign, Some(crate::VAlign::Middle));
+
+    // Hostile oversized heights on non-empty cells and tables remain clamped to MAX_BOX_PX.
+    let huge = parse("<table height='5000' bgcolor='#43324d'><tr><td><p>X</p></td></tr></table>");
+    assert_eq!(table(&huge).rows[0].cells[0].height, Some(MAX_BOX_PX));
+    let huge_div = parse("<div style='height:5000px;background:#43324d'>X</div>");
+    assert_eq!(table(&huge_div).rows[0].cells[0].height, Some(MAX_BOX_PX));
+}

@@ -25,14 +25,14 @@
 //! | margins | `margin` and its sides: a size in `px`, `pt`, `em` or `%` (of 600 px), 0 to 64 pixels a side, negative is 0; `auto` is read for centring only |
 //! | padding | `padding` and its sides: the same units, 0 to 64 pixels a side; a table's `cellpadding` in every one of its cells on the sides the cell gives none of (`blocks.rs`) |
 //! | Outlook's own spacing | `mso-padding-alt` (as `padding`), `mso-margin-top-alt` and `mso-margin-bottom-alt` (as `margin-top` and `margin-bottom`): read only for a side the plain property leaves unsaid, with the same caps |
-//! | a bar of colour | `height` (or a cell's `height` attribute) on a block or cell with a background and nothing in it: a bar that tall, 1 to 64 pixels (`blocks.rs`); without a background it makes no room |
+//! | a bar of colour | `height` (or a table's or cell's `height` attribute) on a block, cell or single-row table (1 to 64 pixels, `blocks.rs`); an empty block without a background makes no room unless inside a tinted container or carrying a bottom border |
 //! | lines round a box | `border` and its sides, `border-width`, `border-style`, `border-color`: a width of 1 to 4 pixels (`thin`, `medium` and `thick` too), solid, dashed or dotted (every other style is drawn solid), and a colour a UI adjusts to its paper |
 //! | rounded corners | `border-radius`: its first length, 0 to 24 pixels |
 //! | line height | `line-height`: a number, a percentage, `em` or a length, 1 to 2.5 times the font size; also the part after the `/` of `font` |
 //! | Outlook's lists | `mso-list` (the level, and the marker text to replace) |
 //! | a table's or cell's width | `width` (pixels or a percentage, clamped like the attribute, which it beats), `max-width` (clamped; a zero one hides) |
 //! | centring | `margin: auto`, `margin: 0 auto`, or `margin-left` and `margin-right` both `auto`: like `align=center` on a table, or on a block with a `max-width` |
-//! | boxes on a line | `display: inline-block`, and `display: table` (a box as wide as what is in it; centred by automatic margins) read as it on anything but a `<table>`, whose display that is anyway |
+//! | boxes on a line | `display: inline-block`, `display: table` (a box as wide as what is in it; centred by automatic margins) read as it on anything but a `<table>`, whose display that is anyway, and a standalone `<a>` styled as a button (a background or frame together with padding) |
 //! | a link or a span as a box of its own | `display: block` on an `<a>` or a `<span>` that has a background, a frame, padding or a width: a block as wide as its line, as a button written so is (no other `display` value says anything but `none` and the table parts below) |
 //! | table parts | `display: table-row` and `display: table-cell` on ordinary blocks and spans |
 //! | where a cell's content sits | `vertical-align`: `top`, `middle`, `bottom` (`text-top` and `baseline` as `top`, `text-bottom` as `bottom`) |

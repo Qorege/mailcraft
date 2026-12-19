@@ -89,7 +89,7 @@ pub fn parse(html: &str) -> Vec<Block> {
 /// the `@media` of the message's style sheets (and a `<style media>`) tested against it.
 pub fn parse_in(html: &str, env: &Env) -> Read {
     let built = build(html, true, env, false);
-    Read { blocks: built.blocks, dark_design: built.dark_design }
+    Read { blocks: built.blocks, dark_design: built.dark_design, background: built.background }
 }
 
 /// A message read for a pane and a theme ([`parse_in`]).
@@ -100,6 +100,9 @@ pub struct Read {
     /// its colours are the sender's own design for the dark theme, and are not turned over to
     /// make them readable on it when they already are.
     pub dark_design: bool,
+    /// The `<body>`'s non-white background colour, so a reading pane can extend it across its
+    /// viewport margins as browsers and mail clients do.
+    pub background: Option<Rgb>,
 }
 
 /// The most text of what a message hides that is kept, in bytes.
@@ -122,6 +125,7 @@ pub(crate) fn counted(html: &str, env: &Env) -> Vec<Block> {
 pub(crate) struct Built {
     pub blocks: Vec<Block>,
     pub dark_design: bool,
+    pub background: Option<Rgb>,
     /// The text of what the message hides, when it was asked for.
     pub hidden: String,
     /// What of it is shown, token by token, when that was asked for.
@@ -515,9 +519,10 @@ fn build_with(
         }
     }
     let dark_design = look.dark_design();
+    let background = builder.body_bg;
     let hidden = builder.unseen.take().unwrap_or_default();
     let (blocks, seen) = builder.finish();
-    Built { blocks, dark_design, hidden, seen }
+    Built { blocks, dark_design, background, hidden, seen }
 }
 
 /// The text of a picture written into the element (an `<img>`'s, or the `background` of a table,
@@ -541,6 +546,7 @@ fn box_holder(builder: &Builder, look: &mut Look<'_>, tag: &Tag<'_>) -> Option<u
             let b = s.as_bytes();
             b.windows(12).any(|w| w.eq_ignore_ascii_case(b"inline-block"))
                 || (b.windows(5).any(|w| w.eq_ignore_ascii_case(b"table")) && asks_box(tag, &Css::parse(s)))
+                || (tag.name == "a" && b.windows(7).any(|w| w.eq_ignore_ascii_case(b"padding")) && asks_box(tag, &css_of(tag)))
         });
     // A table floated to a side stands beside the others its holder holds (and nothing else).
     let floats = !asks && tag.name == "table" && tag.raw_attr("align").is_some();
@@ -844,6 +850,10 @@ struct BlockNode {
     gap: u8,
     /// An Outlook list paragraph.
     mso: bool,
+    /// Explicit height on an unboxed empty block with a bottom border or inside a tinted backdrop.
+    empty_height: u8,
+    /// [`Builder::put`] when this block opened, to tell if it held nothing visible.
+    put_at: usize,
     /// It has a background or a frame: its blocks are collected apart.
     boxed: Option<BoxBuild>,
 }
@@ -875,6 +885,9 @@ struct BoxBuild {
 #[derive(Debug)]
 struct TableBuild {
     rows: Vec<Row>,
+    /// Parallel to `rows`: cells that asked for space of their own (a bar's height or explicit
+    /// non-zero padding), so empty spacer rows survive [`Builder::end_table`].
+    spaced: Vec<Vec<bool>>,
     compose_grid: bool,
     row_group_start: usize,
     width: Option<Length>,
@@ -910,6 +923,9 @@ struct TableBuild {
     /// The row being read is the last one this table may have.
     last_row: bool,
     spacing: Option<u8>,
+    /// Explicit height on the table (clamped to [`MAX_BOX_PX`]), applied to cells of a single-row
+    /// table such as a footer stripe.
+    height: Option<u8>,
     /// `cellpadding`: the room inside each of its cells on the sides they give none of their own.
     cell_padding: Option<u8>,
     /// The table section being read (`<tbody>`, `<thead>`, `<tfoot>`) is not there (`display:
@@ -926,7 +942,11 @@ struct TableBuild {
 #[derive(Debug)]
 struct RowBuild {
     cells: Vec<Cell>,
+    /// Parallel to `cells`: whether each cell asked for space of its own ([`TableBuild::spaced`]).
+    spaced: Vec<bool>,
     background: Option<Rgb>,
+    /// The row's explicit background before backdrop deduplication, for a spacer cell's bar.
+    own_bg: Option<Rgb>,
     /// What its cells take when they don't say.
     valign: Option<VAlign>,
     /// At [`MAX_TABLE_COLUMNS`]: the last cell takes what follows.
@@ -951,6 +971,13 @@ struct CellBuild {
     bg_picture: Option<Box<BgPicture>>,
     /// The height of a coloured bar, when the cell holds nothing ([`bar_px`]).
     bar: Option<u8>,
+    /// Explicit height on the cell even without a background, used for rule-only spacer cells.
+    rule_height: Option<u8>,
+    /// Whether the cell's own style asked for non-zero padding (not inherited from `cellpadding`).
+    own_padding: bool,
+    /// Whether the enclosing table or row is already painted (so `padding: None` defaults to box
+    /// padding in the renderer instead of zero).
+    table_painted: bool,
     /// Not there at all (`display: none`, `hidden`): it is left out of its row, as in a browser.
     gone: bool,
     /// Hidden in its place ([`Cell::held`]).
@@ -1030,6 +1057,8 @@ struct Frame {
     space: u8,
     /// The pixels of margin waiting for the next block.
     gap: u8,
+    /// The pixels of padding or margin waiting above the first block of this frame.
+    leading_gap: u8,
     /// The last thing added was a box on a line, held by the element with this id.
     after_box: Option<usize>,
     /// White space was written since that box.
@@ -1144,6 +1173,8 @@ struct Builder {
     /// for each, how many nodes were open when it was (so that it ends with what holds it), and
     /// whether it is a `<math>`.
     foreign: Vec<(usize, bool)>,
+    /// Non-white background declared on `<body>`, if any.
+    body_bg: Option<Rgb>,
 }
 
 impl Builder {
@@ -1203,6 +1234,7 @@ impl Builder {
             marker_at: None,
             marker_due: None,
             foreign: Vec::new(),
+            body_bg: None,
         }
     }
 
@@ -1677,8 +1709,14 @@ impl Builder {
         self.count = self.count.saturating_add(1);
         let frame = self.frame();
         frame.after_box = None;
-        block.space = if frame.blocks.is_empty() { 0 } else { frame.space.min(MAX_SPACE) };
-        block.gap = if frame.blocks.is_empty() { 0 } else { frame.gap };
+        if frame.blocks.is_empty() {
+            frame.leading_gap = frame.leading_gap.max(frame.gap);
+            block.space = 0;
+            block.gap = 0;
+        } else {
+            block.space = frame.space.min(MAX_SPACE);
+            block.gap = frame.gap;
+        }
         frame.space = 0;
         frame.gap = 0;
         frame.blocks.push(block);
@@ -1726,12 +1764,22 @@ impl Builder {
     fn splice(&mut self, blocks: Vec<Block>, padding: Option<Insets>) {
         let quote = self.quote_depth();
         let pad = padding.unwrap_or_default();
+        if blocks.is_empty() {
+            self.want_gap(pad.top.saturating_add(pad.bottom));
+            return;
+        }
         let inset = self.inset_now();
         let frame = self.frame();
         for (i, mut block) in blocks.into_iter().enumerate() {
             if i == 0 {
-                block.space = if frame.blocks.is_empty() { 0 } else { block.space.max(frame.space).min(MAX_SPACE) };
-                block.gap = if frame.blocks.is_empty() { 0 } else { block.gap.max(frame.gap).max(pad.top) };
+                if frame.blocks.is_empty() {
+                    frame.leading_gap = frame.leading_gap.max(frame.gap).max(pad.top);
+                    block.space = 0;
+                    block.gap = 0;
+                } else {
+                    block.space = block.space.max(frame.space).min(MAX_SPACE);
+                    block.gap = block.gap.max(frame.gap).max(pad.top);
+                }
                 frame.space = 0;
                 frame.gap = 0;
             }
@@ -2138,13 +2186,14 @@ impl Builder {
             mso_item: std::mem::take(&mut self.mso_item),
             inset: std::mem::take(&mut self.inset),
         };
-        self.frames.push(Frame { blocks: Vec::new(), space: 0, gap: 0, after_box: None, box_space: false, outer });
+        self.frames.push(Frame { blocks: Vec::new(), space: 0, gap: 0, leading_gap: 0, after_box: None, box_space: false, outer });
     }
 
-    /// The blocks collected since [`Builder::enter_frame`].
-    fn exit_frame(&mut self) -> Vec<Block> {
+    /// The blocks collected since [`Builder::enter_frame`], with any explicit vertical gap waiting
+    /// above the first block and below the last one.
+    fn exit_frame(&mut self) -> (Vec<Block>, u8, u8) {
         self.flush();
-        let Some(frame) = self.frames.pop() else { return Vec::new() };
+        let Some(frame) = self.frames.pop() else { return (Vec::new(), 0, 0) };
         self.quote = frame.outer.quote;
         self.lists = frame.outer.lists;
         self.pre = frame.outer.pre;
@@ -2152,7 +2201,7 @@ impl Builder {
         self.item = frame.outer.item;
         self.mso_item = frame.outer.mso_item;
         self.inset = frame.outer.inset;
-        frame.blocks
+        (frame.blocks, frame.leading_gap, frame.gap)
     }
 
     fn leave(&mut self, node: Node) {
@@ -2188,14 +2237,28 @@ impl Builder {
                     self.mso_item = false;
                 }
                 if let Some(boxed) = block.boxed {
-                    let blocks = self.exit_frame();
-                    self.end_box(boxed, blocks);
+                    let (blocks, leading_gap, trailing_gap) = self.exit_frame();
+                    self.end_box(boxed, blocks, leading_gap, trailing_gap);
                 }
                 if block.quote {
                     self.quote = self.quote.saturating_sub(1);
                 }
                 if block.rule {
+                    if self.put == block.put_at && block.empty_height > 0 {
+                        self.want_gap(block.empty_height);
+                    }
                     self.rule(block.rule_line);
+                } else if block.empty_height > 0 && self.put == block.put_at && self.backdrop().is_some() {
+                    let spacer = Table {
+                        rows: vec![Row { cells: vec![Cell { padding: bar(None, block.empty_height), ..Cell::default() }] }],
+                        columns: 1,
+                        layout: true,
+                        width: Some(Length::Percent(100)),
+                        ..Table::default()
+                    };
+                    let block = Block { quote: self.quote_depth(), in_item: self.inside_item(), ..Block::new(BlockKind::Table(spacer), Vec::new()) };
+                    self.emit(block, true);
+                    self.put = self.put.saturating_add(1);
                 }
                 self.inset = [self.inset[0].saturating_sub(u16::from(block.inset[0])), self.inset[1].saturating_sub(u16::from(block.inset[1]))];
                 self.want_gap(block.gap);
@@ -2204,8 +2267,8 @@ impl Builder {
                 }
             }
             Kind::InlineBox(boxed, _) => {
-                let blocks = self.exit_frame();
-                self.end_box(*boxed, blocks);
+                let (blocks, leading_gap, trailing_gap) = self.exit_frame();
+                self.end_box(*boxed, blocks, leading_gap, trailing_gap);
             }
             Kind::List { margin, .. } => {
                 self.flush();
@@ -2254,8 +2317,8 @@ impl Builder {
             }
             Kind::CssTableOverflow => self.flush(),
             Kind::Cell(cell) => {
-                let blocks = self.exit_frame();
-                self.end_cell(cell, blocks);
+                let (blocks, leading_gap, trailing_gap) = self.exit_frame();
+                self.end_cell(cell, blocks, leading_gap, trailing_gap);
             }
         }
     }
@@ -2263,13 +2326,26 @@ impl Builder {
     // ---- tables ----
 
     /// A block with a background or a frame of its own: one cell as wide as there is room.
-    fn end_box(&mut self, boxed: BoxBuild, blocks: Vec<Block>) {
-        let (blocks, padding) = match boxed.bar {
-            Some(height) if blank(&blocks) => (Vec::new(), bar(boxed.padding, height)),
+    fn end_box(&mut self, boxed: BoxBuild, blocks: Vec<Block>, leading_gap: u8, trailing_gap: u8) {
+        let (blocks, padding, height) = match boxed.bar {
+            Some(height) if blank(&blocks) => (Vec::new(), bar(boxed.padding, height), None),
             _ if blocks.is_empty() => return,
-            _ => (blocks, boxed.padding),
+            Some(_)
+                if boxed.background.is_none()
+                    && boxed.bg_picture.is_none()
+                    && !boxed.outline
+                    && !boxed.inline
+                    && boxed.width == Some(Length::Percent(100))
+                    && boxed.margin == [0, 0] =>
+            {
+                let padding = with_vertical_gaps(boxed.padding, leading_gap, trailing_gap, true);
+                self.splice(blocks, padding);
+                return;
+            }
+            bar_h => (blocks, with_vertical_gaps(boxed.padding, leading_gap, trailing_gap, false), bar_h),
         };
-        let cell = Cell { blocks, background: boxed.background, padding, radius: boxed.radius, bg_picture: boxed.bg_picture, ..Cell::default() };
+        let cell =
+            Cell { blocks, background: boxed.background, padding, radius: boxed.radius, height, bg_picture: boxed.bg_picture, ..Cell::default() };
         let table = Table {
             rows: vec![Row { cells: vec![cell] }],
             columns: 1,
@@ -2300,7 +2376,7 @@ impl Builder {
         frame.box_space = false;
     }
 
-    fn end_cell(&mut self, cell: CellBuild, blocks: Vec<Block>) {
+    fn end_cell(&mut self, cell: CellBuild, blocks: Vec<Block>, leading_gap: u8, trailing_gap: u8) {
         if cell.gone {
             return;
         }
@@ -2313,10 +2389,20 @@ impl Builder {
         // (A cell hidden in its place, or one of text too small, holds a token not shown: its own
         // tag or its text.)
         let unshown = grid && self.unshown != cell.unshown_at;
-        let (blocks, padding) = match cell.bar {
-            Some(height) if blank(&blocks) => (Vec::new(), bar(cell.padding, height)),
-            _ => (blocks, cell.padding),
+        let cell_painted = cell.table_painted || cell.background.is_some() || cell.bg_picture.is_some() || cell.border.any();
+        let rule_only = !blocks.is_empty() && blocks.iter().all(|b| matches!(b.kind, BlockKind::Rule));
+        let (blocks, padding, height, valign, is_bar) = match (cell.bar, cell.rule_height) {
+            (Some(height), _) if blank(&blocks) => (Vec::new(), bar(cell.padding, height), None, cell.valign, true),
+            (bar_h, rule_h) if rule_only && bar_h.or(rule_h).is_some() => {
+                (blocks, cell.padding, bar_h.or(rule_h), cell.valign.or(Some(VAlign::Bottom)), true)
+            }
+            (Some(height), _) => {
+                (blocks, with_vertical_gaps(cell.padding, leading_gap, trailing_gap, !cell_painted), Some(height), cell.valign, false)
+            }
+            _ if blocks.is_empty() => (blocks, cell.padding, None, cell.valign, false),
+            _ => (blocks, with_vertical_gaps(cell.padding, leading_gap, trailing_gap, !cell_painted), None, cell.valign, false),
         };
+        let spaced = !cell.held && (is_bar || height.is_some() || (cell.own_padding && padding.is_some_and(Insets::any)));
         let cell = Cell {
             blocks,
             header: cell.header,
@@ -2328,7 +2414,8 @@ impl Builder {
             lines: cell.lines,
             padding,
             radius: cell.radius,
-            valign: cell.valign,
+            height,
+            valign,
             bg_picture: cell.bg_picture,
             held: cell.held,
         };
@@ -2356,6 +2443,7 @@ impl Builder {
                         pad.top = 1;
                     }
                     row.cells.push(cell);
+                    row.spaced.push(spaced);
                     return;
                 }
                 Kind::Table(_) => break,
@@ -2394,6 +2482,7 @@ impl Builder {
             }
             if !cells.is_empty() || table.compose_grid {
                 table.rows.push(Row { cells });
+                table.spaced.push(row.spaced);
             }
             return;
         }
@@ -2410,6 +2499,7 @@ impl Builder {
         }
         table.finish_row_group();
         let mut rows = std::mem::take(&mut table.rows);
+        let mut spaced_rows = std::mem::take(&mut table.spaced);
         // A cell's picture written into the message is decoded now that its table is made, and not
         // before: a cell that was not kept (past the caps, or in a table that is flat) takes
         // nothing from the budget. One that can't be decoded is no picture, so a cell without
@@ -2417,17 +2507,33 @@ impl Builder {
         for cell in rows.iter_mut().flat_map(|r| &mut r.cells) {
             cell.bg_picture = self.bg_decoded(cell.bg_picture.take());
         }
-        // (A cell hidden in its place holds its column.)
-        let empty =
-            |cell: &Cell| cell.blocks.is_empty() && cell.background.is_none() && cell.bg_picture.is_none() && !cell.border.any() && !cell.held;
+        // (A cell hidden in its place holds its column; a spacer cell with a bar's height or
+        // explicit non-zero padding holds its row.)
+        let empty = |cell: &Cell, spaced: bool| {
+            cell.blocks.is_empty() && cell.background.is_none() && cell.bg_picture.is_none() && !cell.border.any() && !cell.held && !spaced
+        };
+        let is_spaced = |spaced_rows: &[Vec<bool>], r: usize, c: usize| spaced_rows.get(r).and_then(|row| row.get(c)).copied().unwrap_or(false);
         // Rows and columns that only make room make none here. (A row of cells hidden in their
         // places keeps its place, under a row span too; a table of nothing else shows nothing.)
         // (A grid kept for the composer too: one that shows nothing is no grid to write in.)
-        if rows.iter().flat_map(|r| &r.cells).all(|c| empty(c) || c.held) {
+        if rows
+            .iter()
+            .enumerate()
+            .all(|(r, row)| row.cells.iter().enumerate().all(|(c, cell)| empty(cell, is_spaced(&spaced_rows, r, c)) || cell.held))
+        {
             return;
         }
         if !table.compose_grid {
-            rows.retain(|r| !r.cells.iter().all(empty));
+            let mut r = 0usize;
+            let mut keep_row = Vec::with_capacity(rows.len());
+            rows.retain(|row| {
+                let keep = !row.cells.iter().enumerate().all(|(c, cell)| empty(cell, is_spaced(&spaced_rows, r, c)));
+                keep_row.push(keep);
+                r += 1;
+                keep
+            });
+            let mut keep = keep_row.into_iter();
+            spaced_rows.retain(|_| keep.next().unwrap_or(true));
         }
         let nested = rows.iter().flat_map(|r| &r.cells).any(|c| c.blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))));
         let layout = if table.compose_grid {
@@ -2445,9 +2551,9 @@ impl Builder {
             // that spans columns fills them all, so the empty cells beside it keep their place.)
             if let Some(places) = places(&rows) {
                 let mut used = [false; MAX_TABLE_COLUMNS];
-                for (row, places) in rows.iter().zip(&places) {
-                    for (cell, &(col, cols)) in row.cells.iter().zip(places) {
-                        if !empty(cell) {
+                for (r, (row, places)) in rows.iter().zip(&places).enumerate() {
+                    for (c, (cell, &(col, cols))) in row.cells.iter().zip(places).enumerate() {
+                        if !empty(cell, is_spaced(&spaced_rows, r, c)) {
                             used.iter_mut().skip(col).take(cols).for_each(|slot| *slot = true);
                         }
                     }
@@ -2464,14 +2570,29 @@ impl Builder {
                     });
                 }
             } else {
-                for row in &mut rows {
-                    row.cells.retain(|c| !empty(c));
+                for (r, row) in rows.iter_mut().enumerate() {
+                    let mut c = 0usize;
+                    row.cells.retain(|cell| {
+                        let keep = !empty(cell, is_spaced(&spaced_rows, r, c));
+                        c += 1;
+                        keep
+                    });
                 }
             }
             rows.retain(|r| !r.cells.is_empty());
         }
         if rows.is_empty() {
             return;
+        }
+        if rows.len() == 1
+            && let Some(height) = table.height
+            && let Some(row) = rows.first_mut()
+        {
+            for cell in &mut row.cells {
+                if !cell.held && cell.height.is_none() {
+                    cell.height = Some(height);
+                }
+            }
         }
         // The table's own picture, now that there is a table to put it behind.
         table.bg_picture = self.bg_decoded(table.bg_picture.take());
@@ -2489,6 +2610,7 @@ impl Builder {
             && !table.outline
             && !framed
             && !table.border
+            && table.height.is_none()
             && table.margin == [0, 0]
             && !table.inline
             // (A table that asks for a width, in pixels or a share of the line short of all of it,
@@ -2510,12 +2632,22 @@ impl Builder {
                     || rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).any(floated));
         if layout && plain && !slices && !stands && rows.iter().all(|r| r.cells.len() == 1 && r.cells.iter().all(bare)) {
             let outer = table.outer_align.filter(|_| table.width.is_none());
-            for (i, row) in rows.into_iter().enumerate() {
+            let mut after_content = false;
+            let mut after_spacer = false;
+            for row in rows {
                 for mut cell in row.cells {
-                    if i > 0
+                    if after_content
+                        && !after_spacer
+                        && !cell.blocks.is_empty()
                         && let Some(first) = cell.blocks.first_mut()
                     {
                         first.space = first.space.max(1);
+                    }
+                    if !cell.blocks.is_empty() {
+                        after_content = true;
+                        after_spacer = false;
+                    } else if cell.padding.is_some_and(Insets::any) {
+                        after_spacer = true;
                     }
                     if let Some(align) = outer {
                         cell.blocks.iter_mut().filter(|b| b.align == Align::Left).for_each(|b| b.align = align);
@@ -2565,6 +2697,7 @@ impl Builder {
         self.flush();
         let build = TableBuild {
             rows: Vec::new(),
+            spaced: Vec::new(),
             compose_grid: false,
             row_group_start: 0,
             width: None,
@@ -2584,6 +2717,7 @@ impl Builder {
             full: false,
             last_row: false,
             spacing: None,
+            height: None,
             cell_padding: None,
             section_gone: false,
             inline: false,
@@ -2615,6 +2749,7 @@ impl Builder {
         self.settle();
         let build = TableBuild {
             rows: Vec::new(),
+            spaced: Vec::new(),
             row_group_start: 0,
             compose_grid: match self.compose_tables {
                 ComposeTables::Off => false,
@@ -2641,6 +2776,7 @@ impl Builder {
             full: false,
             last_row: false,
             spacing: css.spacing.or_else(|| tag.attr("cellspacing").and_then(|v| style::spacing(&v))),
+            height: (self.hidden == 0).then(|| bar_px(css.height.or_else(|| tag.attr("height").and_then(|h| style::attr_px(&h))))).flatten(),
             section_gone: false,
             cell_padding: tag.attr("cellpadding").and_then(|v| style::attr_px(&v)).map(|px| px.round().min(f32::from(MAX_BOX_PX)) as u8),
             inline,
@@ -2697,10 +2833,10 @@ impl Builder {
         let gone = css.display_none || tag.has("hidden") || section_gone;
         let hidden = css.hidden || tag.has("hidden") || section_gone;
         let unseen = self.hidden > 0 || hidden;
-        let background =
-            css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|bg| !unseen && Some(*bg) != self.backdrop());
+        let own_bg = css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|_| !unseen);
+        let background = own_bg.filter(|bg| Some(*bg) != self.backdrop());
         let valign = css.valign.or_else(|| attr("valign").and_then(|v| style::valign(&v)));
-        let row = RowBuild { cells: Vec::new(), background, valign, full: false, gone };
+        let row = RowBuild { cells: Vec::new(), spaced: Vec::new(), background, own_bg, valign, full: false, gone };
         if !self.push_node(name, Kind::Row(row), delta, hidden) {
             self.overflow = self.overflow.saturating_add(1);
         }
@@ -2734,7 +2870,15 @@ impl Builder {
                 }
                 if !self.push_node(
                     "",
-                    Kind::Row(RowBuild { cells: Vec::new(), background: None, valign: None, full: false, gone: false }),
+                    Kind::Row(RowBuild {
+                        cells: Vec::new(),
+                        spaced: Vec::new(),
+                        background: None,
+                        own_bg: None,
+                        valign: None,
+                        full: false,
+                        gone: false,
+                    }),
                     Delta::default(),
                     false,
                 ) {
@@ -2771,10 +2915,15 @@ impl Builder {
         let grid = self.table_at(table).is_some_and(|t| t.compose_grid);
         let span =
             |name: &str, min: u32, max: u16| attr(name).and_then(|v| v.trim().parse::<u32>().ok()).map_or(1, |n| n.clamp(min, u32::from(max)) as u16);
-        let background = css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|bg| Some(*bg) != self.backdrop());
-        // (A bar takes its row's colour where it has none of its own, as the cell does.)
-        let colour = background.or_else(|| self.row_at(row).and_then(|r| r.background));
+        let own_bg = css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c)));
+        let background = own_bg.filter(|bg| Some(*bg) != self.backdrop());
+        // (A bar takes its row's or enclosing background's colour where it has none of its own, as the cell does.)
+        let colour = own_bg.or_else(|| self.row_at(row).and_then(|r| r.own_bg)).or_else(|| self.backdrop());
+        let table_painted =
+            self.table_at(table).is_some_and(|t| t.background.is_some() || t.bg_picture.is_some() || t.border || t.outline || t.header)
+                || self.row_at(row).is_some_and(|r| r.background.is_some());
         // `cellpadding` fills the sides the cell's own style leaves open.
+        let own_padding = css.padding.iter().any(|side| side.is_some_and(|px| px > 0));
         let cell_padding = self.table_at(table).and_then(|t| t.cell_padding);
         let mut padding = css.padding;
         if let Some(px) = cell_padding {
@@ -2799,6 +2948,9 @@ impl Builder {
             valign: css.valign.or_else(|| attr("valign").and_then(|v| style::valign(&v))).or_else(|| self.row_at(row).and_then(|r| r.valign)),
             bg_picture,
             bar: colour.and(bar_px(css.height.or_else(|| attr("height").and_then(|h| style::attr_px(&h))))),
+            rule_height: bar_px(css.height.or_else(|| attr("height").and_then(|h| style::attr_px(&h)))),
+            own_padding,
+            table_painted,
             gone: css.display_none || tag.has("hidden"),
             held: self.hidden > 0 || css.hidden,
             faint: false,
@@ -2807,7 +2959,16 @@ impl Builder {
         // A cell hidden in its place (`visibility: hidden` and the like, its own or round it) keeps
         // its room and shows nothing: no colour, picture, lines or bar.
         let build = if build.held {
-            CellBuild { background: None, bg_picture: None, border: Sides::default(), lines: [Line::default(); 4], bar: None, ..build }
+            CellBuild {
+                background: None,
+                bg_picture: None,
+                border: Sides::default(),
+                lines: [Line::default(); 4],
+                bar: None,
+                rule_height: None,
+                own_padding: false,
+                ..build
+            }
         } else {
             build
         };
@@ -3256,18 +3417,42 @@ impl Builder {
         let margin_above = !inline && css.margin_top_zero.map_or(paragraph, |zero| !zero);
         let margin_below = !inline && css.margin_bottom_zero.map_or(paragraph, |zero| !zero);
         // White on what is white anyway is no background, and neither is the colour all around.
-        let background = background.filter(|bg| (!near_white(*bg) || self.tinted()) && Some(*bg) != self.backdrop());
+        let own_bg = background.filter(|bg| !near_white(*bg) || self.tinted());
+        if name == "body" && self.hidden == 0 {
+            self.body_bg = self.body_bg.or(own_bg);
+        }
+        let background = own_bg.filter(|bg| Some(*bg) != self.backdrop());
+        let bar = own_bg.filter(|_| self.hidden == 0).and(bar_px(css.height));
         let outline = css.framed();
         let [top, _, bottom, left] = css.borders;
         // (Only a `max-width` makes a block a card; automatic margins alone have nothing to centre.)
         let capped = css.max_width.filter(|_| !paragraph && name != "body");
-        let boxed = (background.is_some() || source.is_some() || outline || capped.is_some() || inline) && self.frames.len() < MAX_TABLE_DEPTH;
+        let boxed = (background.is_some() || source.is_some() || outline || capped.is_some() || inline || bar.is_some())
+            && self.frames.len() < MAX_TABLE_DEPTH;
+        let box_w = if inline {
+            line_box_width(&css)
+        } else if !paragraph && name != "body" {
+            sized(&css, None).or(Some(Length::Percent(100)))
+        } else {
+            capped.or(Some(Length::Percent(100)))
+        };
+        let narrowed = !inline && matches!(box_w, Some(Length::Px(_)) | Some(Length::Percent(0..=99)));
+        let box_align = if css.centred() && ((narrowed && !inline) || (inline && css.table)) {
+            Align::Center
+        } else if narrowed && self.style().align_attr && self.style().align != Align::Left {
+            self.style().align
+        } else {
+            Align::Left
+        };
         // (Decoded only for a box that is made.)
         let bg_picture = if boxed { self.bg_picture(source, &css) } else { None };
         let padding = css.padding_insets().unwrap_or_default();
         // (A box on a line takes no margins above and below: the lines of boxes have their own gap.)
         let margins = if inline { Insets { top: 0, bottom: 0, ..css.margin_insets() } } else { css.margin_insets() };
         let quote = left && !outline && !inline;
+        let rule = bottom && !outline && !inline;
+        let empty_height =
+            if !boxed && !inline && self.hidden == 0 && (rule || self.backdrop().is_some()) { bar_px(css.height).unwrap_or(0) } else { 0 };
         // A box keeps its padding inside it; any other block has it as room round what it holds.
         // (A quote has its own indent, and an Outlook list paragraph its level's.)
         let mso = matches!(css.mso_list, Some(MsoList::Level(_)));
@@ -3277,17 +3462,20 @@ impl Builder {
             margin: margin_below,
             gap: room(margins.bottom, padding.bottom, !boxed),
             quote,
-            rule: bottom && !outline && !inline,
+            rule,
             rule_line: css.lines[2],
             inset: if plain { [room(margins.left, padding.left, !quote), room(margins.right, padding.right, true)] } else { [0, 0] },
             mso,
+            empty_height,
+            put_at: self.put,
             boxed: boxed.then_some(BoxBuild {
                 background,
                 outline,
-                width: if inline { line_box_width(&css) } else { capped.or(Some(Length::Percent(100))) },
-                // (A `display: table` box with automatic margins stands in the middle of its line.)
+                width: box_w,
+                // (A `display: table` box with automatic margins stands in the middle of its line;
+                // a fixed-width block box also follows `<td align="center">`.)
                 // (Automatic margins do nothing on an `inline-block` box, whatever its `max-width`.)
-                align: if css.centred() && ((capped.is_some() && !inline) || (inline && css.table)) { Align::Center } else { Align::Left },
+                align: box_align,
                 inline,
                 table: inline && css.table,
                 parent: parent.unwrap_or(0),
@@ -3295,7 +3483,7 @@ impl Builder {
                 lines: if outline { css.lines } else { [Line::default(); 4] },
                 radius: if background.is_some() || bg_picture.is_some() || outline { css.radius } else { 0 },
                 margin: [margins.left, margins.right],
-                bar: background.filter(|_| self.hidden == 0).and(bar_px(css.height)),
+                bar,
                 bg_picture,
             }),
         };
@@ -3650,11 +3838,18 @@ pub(crate) fn floated(tag: &Tag<'_>, css: &Css) -> Option<Align> {
 
 /// Whether an element asks to be a box on a line: `display: inline-block`, or `display: table` on
 /// anything but a `<table>`, whose display that is anyway (a `<table style="display:table">` is
-/// laid out as any table is, and floats to the side its `align` names).
+/// laid out as any table is, and floats to the side its `align` names), or a standalone link
+/// styled as a button (a background or frame together with padding).
 pub(crate) fn asks_box(tag: &Tag<'_>, css: &Css) -> bool {
     // (One `display` value is read of an element, so a table part, `Css::table_display`, is
     // never a box as well: it is read first, by `open_css_table_part`.)
-    css.table_display.is_none() && (css.inline_block || (css.table && tag.name != "table"))
+    if css.table_display.is_some() {
+        return false;
+    }
+    if css.inline_block || (css.table && tag.name != "table") {
+        return true;
+    }
+    tag.name == "a" && !css.block && (css.background.is_some() || css.framed()) && css.padding_insets().is_some_and(Insets::any)
 }
 
 /// Whether an open node is a link or a span opened as a block ([`Builder::open_block_box`]): the
@@ -3719,6 +3914,21 @@ fn bar_px(height: Option<f32>) -> Option<u8> {
 /// Whether blocks hold nothing to see: no blocks, or only paragraphs of white space.
 fn blank(blocks: &[Block]) -> bool {
     blocks.iter().all(|b| matches!(b.kind, BlockKind::Paragraph) && b.spans.iter().all(|s| s.text.trim().is_empty()))
+}
+
+/// Add a frame's leading and trailing explicit vertical gaps to a cell's or box's padding.
+/// When `create` is true and no padding was set, create padding holding only those vertical gaps.
+fn with_vertical_gaps(padding: Option<Insets>, leading: u8, trailing: u8, create: bool) -> Option<Insets> {
+    if leading == 0 && trailing == 0 {
+        return padding;
+    }
+    match padding {
+        Some(pad) => {
+            Some(Insets { top: pad.top.saturating_add(leading).min(MAX_BOX_PX), bottom: pad.bottom.saturating_add(trailing).min(MAX_BOX_PX), ..pad })
+        }
+        None if create => Some(Insets { top: leading.min(MAX_BOX_PX), right: 0, bottom: trailing.min(MAX_BOX_PX), left: 0 }),
+        None => None,
+    }
 }
 
 /// The room inside a coloured bar: its height above, on top of its own padding.
@@ -3788,6 +3998,7 @@ impl TableBuild {
             self.compose_grid = false;
         } else {
             self.rows.resize_with(end, || Row { cells: Vec::new() });
+            self.spaced.resize_with(end, Vec::new);
         }
         for (offset, row) in self.rows.iter_mut().skip(self.row_group_start).enumerate() {
             let remaining = end - self.row_group_start - offset;

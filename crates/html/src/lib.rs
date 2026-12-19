@@ -528,6 +528,10 @@ pub struct Cell {
     /// Rounded corners, in pixels.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub radius: u8,
+    /// Minimum height of the cell in pixels (clamped to [`MAX_BOX_PX`]), when the source gives a
+    /// height on a non-empty cell, a rule-only spacer cell, a boxed block or a single-row table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u8>,
     /// Where its content sits in the row, its own or its row's; `None` when the source says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valign: Option<VAlign>,
@@ -553,6 +557,7 @@ impl Default for Cell {
             lines: [Line::default(); 4],
             padding: None,
             radius: 0,
+            height: None,
             valign: None,
             bg_picture: None,
             held: false,
